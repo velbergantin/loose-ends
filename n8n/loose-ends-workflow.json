@@ -1,0 +1,248 @@
+{
+  "name": "Loose Ends - month-end payment matching",
+  "nodes": [
+    {
+      "id": "l1",
+      "name": "Month-end upload",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        200
+      ],
+      "webhookId": "loose-ends-upload",
+      "parameters": {
+        "formTitle": "Month-end close",
+        "formDescription": "Upload the invoice export and the payments export (bank, Stripe or check log). Nothing is posted to your accounting system.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "invoices",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".csv",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "payments",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".csv",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Month end (YYYY-MM-DD)",
+              "placeholder": "2026-11-30",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "l2",
+      "name": "Read invoices",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        80
+      ],
+      "parameters": {
+        "operation": "text",
+        "binaryPropertyName": "invoices",
+        "destinationKey": "invoicesText",
+        "options": {}
+      }
+    },
+    {
+      "id": "l3",
+      "name": "Read payments",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        320
+      ],
+      "parameters": {
+        "operation": "text",
+        "binaryPropertyName": "payments",
+        "destinationKey": "paymentsText",
+        "options": {}
+      }
+    },
+    {
+      "id": "l4",
+      "name": "Join both files",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      }
+    },
+    {
+      "id": "l5",
+      "name": "Match & explain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        200
+      ],
+      "notes": "Why Code: embeds the same rules.js the public demo runs (generated, do not hand-edit).",
+      "parameters": {
+        "jsCode": "const module = { exports: {} };\n'use strict';\n\n(() => {\n  const normalize = (s) => s.toLowerCase()\n    .replace(/\\b(?:inc|llc|ltd|co|corp|company)\\b/g, '')\n    .replace(/[^\\p{L}\\p{N}]/gu, '');\n\n  function* csv(text) {\n    text = text.replace(/^\\uFEFF/, '');\n    let fields = [], field = '', quoted = false, closed = false, bad = false;\n    let started = false;\n    for (let i = 0; i <= text.length; i++) {\n      const char = text[i];\n      if (quoted && char !== undefined) {\n        if (char !== '\"') field += char;\n        else if (text[i + 1] === '\"') { field += '\"'; i++; }\n        else { quoted = false; closed = true; }\n        continue;\n      }\n      if (char === undefined || char === '\\r' || char === '\\n') {\n        if (started) yield { fields: [...fields, field], bad: bad || quoted };\n        if (char === '\\r' && text[i + 1] === '\\n') i++;\n        fields = [];\n        field = '';\n        quoted = closed = bad = started = false;\n        continue;\n      }\n      started = true;\n      if (char === ',') {\n        fields.push(field);\n        field = '';\n        closed = false;\n      } else if (char === '\"' && !field && !closed) quoted = true;\n      else {\n        bad ||= closed || char === '\"';\n        field += char;\n      }\n    }\n  }\n\n  function validDate(value) {\n    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) return false;\n    const time = Date.parse(value);\n    return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;\n  }\n\n  function cents(value) {\n    if (!/^-?(?:\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.\\d{1,2})?$/.test(value)) return NaN;\n    const negative = value.startsWith('-');\n    const [whole, fraction = ''] = value.replace(/[-,]/g, '').split('.');\n    const amount = Number(whole + fraction.padEnd(2, '0'));\n    return Number.isSafeInteger(amount) ? (negative ? -amount : amount) : NaN;\n  }\n\n  function parse(text, required, convert) {\n    const records = csv(text);\n    const header = records.next().value;\n    const names = header?.fields.map((field) => field.trim().toLowerCase());\n    const rows = [], errors = [];\n    if (!names || header.bad || required.some((name) => !names.includes(name))) {\n      return { rows, errors: [{ row: 1, message: 'Missing or invalid required header' }] };\n    }\n    let row = 1;\n    for (const record of records) {\n      row++;\n      const values = record.fields;\n      const entry = record.bad || values.length !== names.length\n        ? 'Invalid CSV record'\n        : convert(required.map((name) => values[names.indexOf(name)]), row);\n      if (typeof entry === 'string') errors.push({ row, message: entry });\n      else rows.push(entry);\n    }\n    return { rows, errors };\n  }\n\n  function parseInvoices(text) {\n    const seen = new Set();\n    const { rows: invoices, errors } = parse(text,\n      ['invoice_number', 'customer', 'issue_date', 'due_date', 'currency', 'amount'],\n      ([number, customer, issueDate, dueDate, currency, rawAmount], row) => {\n        const amount = cents(rawAmount);\n        if (!validDate(issueDate) || !validDate(dueDate)) return 'Invalid date';\n        if (currency !== 'USD') return 'Invalid currency';\n        if (!Number.isFinite(amount)) return 'Invalid amount';\n        const key = normalize(number);\n        if (seen.has(key)) return 'Duplicate invoice number';\n        seen.add(key);\n        return { row, number, customer, issueDate, dueDate, currency, amount };\n      });\n    return { invoices, errors };\n  }\n\n  function parsePayments(text) {\n    const seen = new Set();\n    const { rows: payments, errors } = parse(text,\n      ['payment_id', 'date', 'method', 'payer', 'reference', 'currency', 'gross', 'fee'],\n      ([id, date, rawMethod, payer, reference, currency, rawGross, rawFee], row) => {\n        const method = rawMethod.toLowerCase();\n        const gross = cents(rawGross), fee = rawFee === '' ? 0 : cents(rawFee);\n        if (!validDate(date)) return 'Invalid date';\n        if (currency !== 'USD') return 'Invalid currency';\n        if (!['stripe', 'ach', 'wire', 'check'].includes(method)) return 'Invalid payment method';\n        if (![gross, fee, gross - fee].every(Number.isSafeInteger)) return 'Invalid money';\n        if (seen.has(id)) return 'Duplicate payment ID';\n        seen.add(id);\n        return { row, id, date, method, payer, reference, currency, gross, fee, net: gross - fee };\n      });\n    return { payments, errors };\n  }\n\n  const days = (from, to) => (Date.parse(to) - Date.parse(from)) / 86400000;\n  const compare = (a, b) => (a > b) - (a < b);\n  const sum = (items, value) => items.reduce((total, item) => total + value(item), 0);\n\n  function referenceIndex(reference, number) {\n    const key = normalize(number);\n    if (!key) return -1;\n    const numeric = key.match(/\\d{3,}$/)?.[0];\n    const alphanumeric = '[\\\\p{L}\\\\p{N}]';\n    const exact = [...key].join('[^\\\\p{L}\\\\p{N}]*');\n    const alternatives = numeric ? exact + '|' + numeric : exact;\n    const token = new RegExp('(?<!' + alphanumeric + ')(?:' + alternatives + ')(?!' + alphanumeric + ')', 'u');\n    return token.exec(reference.toLowerCase())?.index ?? -1;\n  }\n\n  const sameName = (a, b) => {\n    const key = normalize(a);\n    return key !== '' && key === normalize(b);\n  };\n\n  function reconcile(invoices, payments, { asOf, tolerance = 100 }) {\n    const matches = invoices.map((invoice) => ({\n      invoice, payments: [], paid: 0, remaining: invoice.amount, status: 'open', notes: []\n    }));\n    const byDue = [...matches].sort((a, b) =>\n      compare(a.invoice.dueDate, b.invoice.dueDate) || a.invoice.row - b.invoice.row);\n    const ordered = [...payments].sort((a, b) => compare(a.date, b.date) || a.row - b.row);\n    const resolved = new Set(), high = new Set(), review = new Set();\n    const issues = new Map();\n    const apply = (match, payment, applied, rule, confidence) => {\n      match.payments.push({ payment, applied, rule, confidence });\n      match.paid += applied;\n      match.remaining -= applied;\n      resolved.add(payment);\n      (confidence === 'high' ? high : review).add(payment);\n    };\n    const duplicate = (payment, candidates) => {\n      for (const match of candidates) {\n        if (match.remaining > 0) continue;\n        const earlier = match.payments.at(-1)?.payment;\n        if (!earlier || earlier.date > payment.date ||\n            (earlier.date === payment.date && earlier.row >= payment.row) ||\n            days(earlier.date, payment.date) > 7 || earlier.gross !== payment.gross ||\n            !sameName(earlier.payer, payment.payer)) continue;\n        issues.set(payment, { payment, reason: 'duplicate',\n          message: 'Duplicate of payment ' + earlier.id, candidates: [match.invoice.number] });\n        resolved.add(payment);\n        return true;\n      }\n      return false;\n    };\n\n    for (const payment of ordered) {\n      const named = matches.map((match) => ({ match, index: referenceIndex(payment.reference, match.invoice.number) }))\n        .filter(({ index }) => index >= 0).sort((a, b) => a.index - b.index).map(({ match }) => match);\n      const available = named.filter(({ remaining }) => remaining > 0);\n      if (!available.length && named.length) {\n        if (duplicate(payment, named)) continue;\n        available.push(named[0]);\n      }\n      let cash = payment.gross;\n      for (const [index, match] of available.entries()) {\n        if (cash <= 0) break;\n        const applied = index === available.length - 1 ? cash : Math.min(cash, match.remaining);\n        apply(match, payment, applied, 'REFERENCE', 'high');\n        cash -= applied;\n      }\n    }\n\n    const samePayer = (match, payment) => sameName(match.invoice.customer, payment.payer);\n    for (const payment of ordered) {\n      if (resolved.has(payment)) continue;\n      const candidates = byDue.filter((match) => samePayer(match, payment));\n      const exact = candidates.find(({ remaining }) => remaining > 0 && remaining === payment.gross);\n      if (exact) apply(exact, payment, payment.gross, 'AMOUNT_PAYER', 'high');\n      else duplicate(payment, candidates);\n    }\n\n    for (const payment of ordered) {\n      if (resolved.has(payment)) continue;\n      const open = byDue.filter(({ remaining }) => remaining > 0);\n      if (open.some((match) => samePayer(match, payment))) continue;\n      const exact = open.filter(({ remaining }) => remaining === payment.gross);\n      if (exact.length === 1) apply(exact[0], payment, payment.gross, 'AMOUNT_ONLY', 'medium');\n      else if (exact.length > 1) {\n        const candidates = exact.map(({ invoice }) => invoice.number);\n        issues.set(payment, { payment, reason: 'ambiguous',\n          message: 'Equal balances on ' + candidates.join(', '), candidates });\n        resolved.add(payment);\n        review.add(payment);\n      } else duplicate(payment, byDue.filter(({ invoice }) => invoice.amount === payment.gross));\n    }\n\n    for (const payment of ordered) {\n      if (resolved.has(payment) || payment.gross <= 0) continue;\n      const match = byDue.find((candidate) =>\n        samePayer(candidate, payment) && candidate.remaining > payment.gross);\n      if (match) apply(match, payment, payment.gross, 'PAYER_PARTIAL', 'medium');\n    }\n\n    for (const match of matches) {\n      const { paid, remaining } = match;\n      if (!paid && remaining !== 0) continue;\n      if (remaining === 0) match.status = 'paid';\n      else if (Math.abs(remaining) <= tolerance) {\n        match.status = 'paid_within_tolerance';\n        match.notes.push(remaining > 0\n          ? 'short by ' + formatCents(remaining) + ', likely bank or card fee written off'\n          : 'over by ' + formatCents(-remaining) + ', within tolerance');\n      } else if (remaining > 0) match.status = 'short_paid';\n      else {\n        match.status = 'overpaid';\n        match.notes.push('overpaid by ' + formatCents(-remaining));\n      }\n    }\n\n    const openInvoices = matches.filter(({ status }) => status === 'open' || status === 'short_paid')\n      .map((match) => ({ ...match, daysOverdue: Math.max(0, days(match.invoice.dueDate, asOf)) }))\n      .sort((a, b) => b.daysOverdue - a.daysOverdue || a.invoice.row - b.invoice.row);\n    const unmatchedPayments = ordered.filter((payment) => issues.has(payment) || !resolved.has(payment))\n      .map((payment) => issues.get(payment) ?? {\n        payment, reason: 'no_invoice', message: 'No matching invoice', candidates: []\n      });\n    const count = (status) => matches.filter((match) => match.status === status).length;\n    const invoiced = sum(invoices, ({ amount }) => amount);\n    const received = sum(payments, ({ gross }) => gross);\n    const fees = sum(payments, ({ fee }) => fee);\n    const openBalance = sum(openInvoices, ({ remaining }) => remaining);\n    const unappliedCash = sum(unmatchedPayments, ({ payment }) => payment.gross) +\n      sum(matches, ({ remaining }) => Math.max(0, -remaining));\n    const writtenOff = sum(matches, ({ status, remaining }) =>\n      status === 'paid_within_tolerance' ? Math.max(0, remaining) : 0);\n    // Invoiced = received - unappliedCash + openBalance + writtenOff.\n    const difference = invoiced - received + unappliedCash - openBalance - writtenOff;\n    const summary = {\n      invoices: invoices.length, payments: payments.length, matchedHigh: high.size, needsReview: review.size,\n      paid: count('paid') + count('paid_within_tolerance'), shortPaid: count('short_paid'),\n      overpaid: count('overpaid'), open: count('open'), unmatchedPayments: unmatchedPayments.length,\n      duplicates: unmatchedPayments.filter(({ reason }) => reason === 'duplicate').length,\n      invoiced, received, fees, netDeposited: received - fees, openBalance, unappliedCash, writtenOff, difference\n    };\n    return { matches, openInvoices, unmatchedPayments, summary };\n  }\n\n  function formatCents(value) {\n    const digits = String(Math.abs(value)).padStart(3, '0');\n    return (value < 0 ? '-' : '') +\n      digits.slice(0, -2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',') + '.' + digits.slice(-2);\n  }\n\n  function toReportCSV(result, decisions = {}) {\n    const lines = ['type,id,party,amount,status,rule,note,decision'];\n    const encode = (value) => {\n      let cell = String(value);\n      if (/^[=+\\-@\\t\\r]/.test(cell)) cell = \"'\" + cell;\n      return /[\",\\r\\n]/.test(cell) ? '\"' + cell.replace(/\"/g, '\"\"') + '\"' : cell;\n    };\n    const add = (type, id, party, amount, status, rule, note) => {\n      const decision = decisions[type + ':' + id];\n      lines.push([type, id, party, formatCents(amount), status, rule,\n        [note, decision?.note].filter(Boolean).join('; '), decision?.status ?? 'pending'].map(encode).join(','));\n    };\n    const listed = new Set();\n    for (const { invoice, payments, status, notes } of [...result.matches, ...result.openInvoices]) {\n      if (listed.has(invoice.number)) continue;\n      listed.add(invoice.number);\n      add('invoice', invoice.number, invoice.customer, invoice.amount, status,\n        [...new Set(payments.map(({ rule }) => rule))].join('; '), notes.join('; '));\n    }\n    for (const { payment, reason, message } of result.unmatchedPayments) {\n      add('payment', payment.id, payment.payer, payment.gross, reason, '', message);\n    }\n    return lines.join('\\r\\n');\n  }\n\n  // Fernhill Design Studio's November 2026 receivables and bank activity.\n  const SAMPLE_AS_OF = '2026-11-30';\n  const SAMPLE_INVOICES_CSV = `invoice_number,customer,issue_date,due_date,currency,amount\nINV-1042,Alder & Finch,2026-11-01,2026-11-15,USD,500\nINV-1043,Harbor Millworks,2026-11-01,2026-11-15,USD,650\nINV-1044,Harbor Millworks,2026-11-02,2026-11-16,USD,750\nINV-1045,Juniper Cartography,2026-11-03,2026-11-17,USD,300\nINV-1046,Northwind Traders,2026-11-03,2026-11-17,USD,450\nINV-1047,Wren Cycle Works,2026-11-04,2026-11-18,USD,525\nINV-1048,Glade Printworks,2026-11-04,2026-11-18,USD,725\nINV-1049,Canopy Textiles,2026-11-05,2026-11-19,USD,840\nINV-1050,Brook Cabinetry,2026-11-06,2026-11-20,USD,410\nINV-1051,Silver Reed Press,2026-11-07,2026-11-21,USD,900\nINV-1052,Summit Kiln,2026-11-08,2026-11-22,USD,275\nINV-1053,Stonecrop Florals,2026-11-08,2026-11-23,USD,275\nINV-1054,Birch House Ceramics,2026-11-09,2026-11-23,USD,610\nINV-1055,Elmlight Coffee,2026-11-10,2026-11-24,USD,370\nINV-1056,Blue Meadow Goods,2026-11-11,2026-11-25,USD,560\nINV-1057,Pine Loom Studio,2026-11-12,2026-11-26,USD,630\nINV-1058,Marsh Letterpress,2026-11-31,2026-11-27,USD,315`;\n  const SAMPLE_PAYMENTS_CSV = `payment_id,date,method,payer,reference,currency,gross,fee\nP01,2026-11-15,ach,Alder & Finch,pymt inv1042 thx,USD,500,\nP02,2026-11-16,wire,Harbor Millworks,INV-1043 INV-1044,USD,\"1,400.00\",5\nP03,2026-11-17,check,Juniper Cartography,Payment for 1045,USD,300,\nP04,2026-11-18,ach,Northwind Traders LLC,,USD,450,\nP05,2026-11-18,ach,Wren Cycle Works,,USD,525,\nP06,2026-11-19,ach,Glade AP Desk,,USD,725,\nP07,2026-11-19,ach,Canopy Textiles,,USD,340,\nP08,2026-11-20,stripe,Brook Cabinetry,INV-1050,USD,409.50,12.15\nP09,2026-11-21,wire,Silver Reed Press,inv 1051,USD,925,8\nP10,2026-11-21,ach,Alder & Finch,INV-1042,USD,500,\nP11,2026-11-22,ach,Shared Services Desk,,USD,275,\nP12,2026-11-22,check,Orchard Shipping,,USD,125,\nP13,2026-11-23,ach,Birch House Ceramics,INV-1054,USD,310,\nP14,2026-11-24,ach,Birch House Ceramics,INV-1054,USD,300,\nP15,2026-11-24,check,Elmlight Coffee,,USD,370,\nP16,2026-11-25,stripe,Blue Meadow Goods,INV-1056,USD,560,16.54\nP17,2026-11-26,ach,Unknown Remitter,,USD,87,\nP18,2026-11-27,cash,Pine Loom Studio,INV-1057,USD,630,`;\n\n  const api = { parseInvoices, parsePayments, normalize, reconcile, formatCents, toReportCSV,\n    SAMPLE_AS_OF, SAMPLE_INVOICES_CSV, SAMPLE_PAYMENTS_CSV };\n  if (typeof module !== 'undefined' && module.exports) module.exports = api;\n  else globalThis.LooseEnds = api;\n})();\n\nconst R = module.exports;\n\n// Why Code: runs the same reconcile() as the demo on the two uploaded CSVs and returns one row per report line.\nconst j = $input.first().json;\nconst asOf = $('Month-end upload').first().json['Month end (YYYY-MM-DD)'];\nconst pi = R.parseInvoices(j.invoicesText || ''), pp = R.parsePayments(j.paymentsText || '');\nconst res = R.reconcile(pi.invoices, pp.payments, { asOf, tolerance: 100 });\nconst s = res.summary, m = R.formatCents;\nconst summaryText = [\n  'Month end ' + asOf + ': ' + s.invoices + ' invoices, ' + s.payments + ' payments.',\n  'Auto-matched with high confidence: ' + s.matchedHigh + '. Needs review: ' + s.needsReview + '.',\n  'Open balance ' + m(s.openBalance) + ' across ' + res.openInvoices.length + ' invoices. Unapplied cash ' + m(s.unappliedCash) + '. Fees ' + m(s.fees) + '.',\n  'Payments to explain: ' + res.unmatchedPayments.map(u => u.payment.id + ' (' + u.reason + ')').join(', ') + '.',\n  s.difference ? 'UNEXPLAINED DIFFERENCE ' + m(s.difference) + '.' : 'Every dollar is explained.',\n  (pi.errors.length + pp.errors.length) ? (pi.errors.length + pp.errors.length) + ' rows were skipped: ' + [...pi.errors.map(e => 'invoices row ' + e.row + ' ' + e.message), ...pp.errors.map(e => 'payments row ' + e.row + ' ' + e.message)].join('; ') : ''\n].filter(Boolean).join('\\n');\nconst runAt = new Date().toISOString();\n// full-text CSV parse so quoted fields with commas or newlines stay in one record\nconst recs = []; { const t = R.toReportCSV(res, {}); let rec = [], f = '', q = false;\n  for (let i = 0; i < t.length; i++) { const c = t[i];\n    if (q) { if (c === '\"' && t[i + 1] === '\"') { f += '\"'; i++; } else if (c === '\"') q = false; else f += c; }\n    else if (c === '\"') q = true; else if (c === ',') { rec.push(f); f = ''; }\n    else if (c === '\\r' || c === '\\n') { if (c === '\\r' && t[i + 1] === '\\n') i++; rec.push(f); recs.push(rec); rec = []; f = ''; }\n    else f += c; }\n  rec.push(f); recs.push(rec); }\nconst header = recs.shift();\nconst rows = recs.filter(r => r.length === header.length);\nconst base = { month_end: asOf, run_at: runAt, summary_text: summaryText + '\\nRows in the sheet with an older run_at are no longer loose ends.' };\nif (!rows.length) return [{ json: { ...base, type: 'summary', id: asOf, key: 'summary:' + asOf } }];\nreturn rows.map(v => { const o = { ...base }; header.forEach((h, i) => o[h] = v[i] ?? ''); o.key = o.type + ':' + o.id + ':' + asOf; delete o.decision; return { json: o }; });"
+      }
+    },
+    {
+      "id": "l6",
+      "name": "Close report",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "close"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [
+            "key"
+          ],
+          "value": {
+            "key": "={{ $json.key }}",
+            "month_end": "={{ $json.month_end }}",
+            "type": "={{ $json.type }}",
+            "id": "={{ $json.id }}",
+            "party": "={{ $json.party }}",
+            "amount": "={{ $json.amount }}",
+            "status": "={{ $json.status }}",
+            "rule": "={{ $json.rule }}",
+            "note": "={{ $json.note }}",
+            "run_at": "={{ $json.run_at }}"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets"
+        }
+      }
+    },
+    {
+      "id": "l7",
+      "name": "Loose-ends email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1200,
+        200
+      ],
+      "executeOnce": true,
+      "parameters": {
+        "sendTo": "bookkeeper@example.com",
+        "subject": "=Month-end close {{ $('Match & explain').first().json.month_end }}: loose ends",
+        "emailType": "text",
+        "message": "={{ $('Match & explain').first().json.summary_text }}\n\nFull report: the 'close' tab in the Close report sheet. Add your decision in the decision column; this workflow never overwrites it.",
+        "options": {}
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Month-end upload": {
+      "main": [
+        [
+          {
+            "node": "Read invoices",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read payments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read invoices": {
+      "main": [
+        [
+          {
+            "node": "Join both files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read payments": {
+      "main": [
+        [
+          {
+            "node": "Join both files",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Join both files": {
+      "main": [
+        [
+          {
+            "node": "Match & explain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Match & explain": {
+      "main": [
+        [
+          {
+            "node": "Close report",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Loose-ends email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
